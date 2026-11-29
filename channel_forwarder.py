@@ -3,15 +3,17 @@ import logging
 import os
 import re
 import time
+from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote
+from zoneinfo import ZoneInfo
 
 import requests
 from bs4 import BeautifulSoup
 
-# --------------------------------------------------
-# НАСТРОЙКИ
-# --------------------------------------------------
+# ==========================================
+# SETTINGS
+# ==========================================
 
 CHANNEL = "militsya_uzbek"
 CHANNEL_URL = f"https://t.me/s/{CHANNEL}"
@@ -19,8 +21,11 @@ CHANNEL_URL = f"https://t.me/s/{CHANNEL}"
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 GROUP_CHAT_ID = os.getenv("GROUP_CHAT_ID")
 
-SEEN_FILE = Path("channel_seen.json")
-MAX_VIDEO_SIZE = 49 * 1024 * 1024  # Ограничение около 49 МБ
+STATE_FILE = Path("channel_seen.json")
+TZ = ZoneInfo("Asia/Tashkent")
+
+MAX_DAILY_POSTS = 2
+MAX_MEDIA_SIZE = 49 * 1024 * 1024
 
 HEADERS = {
     "User-Agent": (
@@ -38,44 +43,167 @@ session = requests.Session()
 session.headers.update(HEADERS)
 
 
-# --------------------------------------------------
-# СОСТОЯНИЕ: УЖЕ ОБРАБОТАННЫЕ ПУБЛИКАЦИИ
-# --------------------------------------------------
+# ==========================================
+# STATE
+# ==========================================
 
-def load_seen():
-    if not SEEN_FILE.exists():
+def load_state():
+    if not STATE_FILE.exists():
         return None
 
     try:
-        data = json.loads(SEEN_FILE.read_text(encoding="utf-8"))
-        return set(data)
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+
+        # Совместимость со старой версией:
+        # раньше файл содержал обычный список ID.
+        if isinstance(data, list):
+            return {
+                "seen": data,
+                "daily": {}
+            }
+
+        return {
+            "seen": data.get("seen", []),
+            "daily": data.get("daily", {})
+        }
+
     except Exception as error:
-        logging.error("Ошибка чтения истории: %s", error)
-        return set()
+        logging.error("State loading error: %s", error)
+
+        # Не сбрасываем историю при ошибке чтения.
+        raise
 
 
-def save_seen(seen):
-    SEEN_FILE.write_text(
-        json.dumps(sorted(seen), ensure_ascii=False, indent=2),
+def save_state(state):
+    STATE_FILE.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2),
         encoding="utf-8"
     )
 
 
-# --------------------------------------------------
-# ПОЛУЧЕНИЕ ПУБЛИКАЦИЙ
-# --------------------------------------------------
+# ==========================================
+# MEDIA URL EXTRACTION
+# ==========================================
+
+def extract_media(message):
+
+    # PHOTO
+    photo_url = None
+
+    photo = message.select_one(
+        ".tgme_widget_message_photo"
+    )
+
+    if photo:
+        style = photo.get("style", "")
+
+        match = re.search(
+            r"background-image:\s*url\(['\"]?(.*?)['\"]?\)",
+            style
+        )
+
+        if match:
+            photo_url = match.group(1)
+
+    if not photo_url:
+        image = message.select_one(
+            ".tgme_widget_message_photo img"
+        )
+
+        if image:
+            photo_url = image.get("src")
+
+    # VIDEO
+    video_url = None
+
+    video_selectors = [
+        ".tgme_widget_message_video_player",
+        ".tgme_widget_message_video_wrap",
+        "video",
+        "video source"
+    ]
+
+    for selector in video_selectors:
+        element = message.select_one(selector)
+
+        if not element:
+            continue
+
+        for attribute in [
+            "src",
+            "data-src",
+            "data-video",
+            "data-video-src"
+        ]:
+            value = element.get(attribute)
+
+            if value and value.startswith("http"):
+                video_url = value
+                break
+
+        if video_url:
+            break
+
+    # Ищем прямую ссылку MP4 в HTML.
+    if not video_url:
+        html = str(message)
+
+        patterns = [
+            r'https?://[^"\'\s<>]+\.mp4(?:\?[^"\'\s<>]*)?',
+            r'https?://[^"\'\s<>]+/video/[^"\'\s<>]+'
+        ]
+
+        for pattern in patterns:
+            match = re.search(
+                pattern,
+                html,
+                re.IGNORECASE
+            )
+
+            if match:
+                video_url = unquote(
+                    match.group(0).replace("&amp;", "&")
+                )
+                break
+
+    if video_url:
+        return "video", video_url
+
+    if photo_url:
+        return "photo", photo_url
+
+    return None, None
+
+
+# ==========================================
+# GET CHANNEL POSTS
+# ==========================================
 
 def get_posts():
-    logging.info("Открываем канал: %s", CHANNEL_URL)
 
-    response = session.get(CHANNEL_URL, timeout=30)
+    logging.info("Opening channel: %s", CHANNEL_URL)
+
+    response = session.get(
+        CHANNEL_URL,
+        timeout=40
+    )
+
     response.raise_for_status()
 
-    soup = BeautifulSoup(response.text, "html.parser")
+    soup = BeautifulSoup(
+        response.text,
+        "html.parser"
+    )
+
     posts = []
 
-    for wrap in soup.select(".tgme_widget_message_wrap"):
-        message = wrap.select_one(".tgme_widget_message")
+    for wrap in soup.select(
+        ".tgme_widget_message_wrap"
+    ):
+
+        message = wrap.select_one(
+            ".tgme_widget_message"
+        )
 
         if not message:
             continue
@@ -94,149 +222,151 @@ def get_posts():
             if text_element else ""
         )
 
-        video_url = find_video_url(message)
+        media_type, media_url = extract_media(message)
 
         posts.append({
             "id": post_id,
             "caption": caption,
-            "video_url": video_url
+            "media_type": media_type,
+            "media_url": media_url
         })
 
-    logging.info("Найдено публикаций: %s", len(posts))
+    logging.info("Posts found: %s", len(posts))
 
     return posts
 
 
-# --------------------------------------------------
-# ПОИСК ССЫЛКИ НА ВИДЕО
-# --------------------------------------------------
+# ==========================================
+# DOWNLOAD MEDIA
+# ==========================================
 
-def find_video_url(message):
-    # Сначала ищем стандартные HTML video/source
-    selectors = [
-        "video[src]",
-        "video source[src]",
-        "source[src]",
-        "video[data-src]",
-        "video[data-video]"
-    ]
-
-    for selector in selectors:
-        element = message.select_one(selector)
-
-        if element:
-            for attribute in ("src", "data-src", "data-video"):
-                value = element.get(attribute)
-
-                if value and value.startswith("http"):
-                    return value
-
-    # Проверяем атрибуты элементов видеоплеера
-    for element in message.select(
-        ".tgme_widget_message_video_player, "
-        ".tgme_widget_message_video_wrap"
-    ):
-        for attribute in ("data-video", "data-src", "src"):
-            value = element.get(attribute)
-
-            if value and value.startswith("http"):
-                return value
-
-    # Последняя попытка: ищем прямые ссылки на видео в HTML
-    html = str(message)
-
-    patterns = [
-        r'https?://[^"\']+\.mp4(?:\?[^"\']*)?',
-        r'https?://[^"\']+telegram-cdn[^"\']+',
-    ]
-
-    for pattern in patterns:
-        match = re.search(pattern, html, re.IGNORECASE)
-
-        if match:
-            return match.group(0).replace("&amp;", "&")
-
-    return None
-
-
-# --------------------------------------------------
-# СКАЧИВАНИЕ ВИДЕО
-# --------------------------------------------------
-
-def download_video(url):
-    logging.info("Пробуем скачать видео")
+def download_media(url, media_type):
 
     try:
+
         response = session.get(
             url,
             stream=True,
-            timeout=(20, 60)
+            timeout=(20, 90)
         )
+
         response.raise_for_status()
 
         content_type = response.headers.get(
             "Content-Type", ""
         ).lower()
 
-        content_length = int(
-            response.headers.get("Content-Length", 0)
+        extension = (
+            ".mp4" if media_type == "video"
+            else ".jpg"
         )
 
-        if content_length > MAX_VIDEO_SIZE:
-            logging.warning("Видео слишком большое: %s байт", content_length)
-            return None
+        if media_type == "video":
+            if (
+                "video" not in content_type
+                and ".mp4" not in url.lower()
+            ):
+                logging.error(
+                    "Not a video file: %s",
+                    content_type
+                )
+                return None
 
-        if "video" not in content_type and ".mp4" not in url.lower():
-            logging.warning(
-                "Получен неожиданный тип файла: %s",
+        elif (
+            "image" not in content_type
+            and not any(
+                ext in url.lower()
+                for ext in [".jpg", ".jpeg", ".png", ".webp"]
+            )
+        ):
+            logging.error(
+                "Not an image file: %s",
                 content_type
             )
             return None
 
-        filename = Path("/tmp/channel_video.mp4")
+        content_length = int(
+            response.headers.get("Content-Length", 0)
+        )
+
+        if content_length > MAX_MEDIA_SIZE:
+            logging.error("Media exceeds size limit")
+            return None
+
+        path = Path("/tmp/channel_media" + extension)
+
         downloaded = 0
 
-        with open(filename, "wb") as file:
-            for chunk in response.iter_content(chunk_size=1024 * 256):
+        with open(path, "wb") as file:
+
+            for chunk in response.iter_content(
+                chunk_size=256 * 1024
+            ):
+
                 if not chunk:
                     continue
 
                 downloaded += len(chunk)
 
-                if downloaded > MAX_VIDEO_SIZE:
-                    logging.warning("Видео превысило лимит размера")
+                if downloaded > MAX_MEDIA_SIZE:
+                    logging.error("Media too large")
+                    path.unlink(missing_ok=True)
                     return None
 
                 file.write(chunk)
 
         if downloaded == 0:
-            logging.warning("Скачанный файл пустой")
+            path.unlink(missing_ok=True)
             return None
 
-        logging.info("Видео скачано: %s байт", downloaded)
+        logging.info(
+            "Downloaded %s bytes",
+            downloaded
+        )
 
-        return filename
+        return path
 
     except Exception as error:
-        logging.error("Ошибка скачивания видео: %s", error)
+
+        logging.error(
+            "Download error: %s",
+            error
+        )
+
         return None
 
 
-# --------------------------------------------------
-# ОТПРАВКА В TELEGRAM
-# --------------------------------------------------
+# ==========================================
+# TELEGRAM SENDING
+# ==========================================
 
-def send_video(video_path, caption):
+def send_media(path, media_type, caption):
+
     if not BOT_TOKEN or not GROUP_CHAT_ID:
-        logging.error("Не заданы BOT_TOKEN или GROUP_CHAT_ID")
+        logging.error("Telegram secrets are missing")
         return False
 
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo"
+    method = (
+        "sendVideo"
+        if media_type == "video"
+        else "sendPhoto"
+    )
 
-    caption = caption.strip()
+    url = (
+        f"https://api.telegram.org/"
+        f"bot{BOT_TOKEN}/{method}"
+    )
+
+    field = (
+        "video"
+        if media_type == "video"
+        else "photo"
+    )
 
     try:
-        with open(video_path, "rb") as video:
+
+        with open(path, "rb") as file:
+
             response = requests.post(
                 url,
                 data={
@@ -245,10 +375,9 @@ def send_video(video_path, caption):
                     "supports_streaming": "true"
                 },
                 files={
-                    "video": (
-                        "channel_video.mp4",
-                        video,
-                        "video/mp4"
+                    field: (
+                        path.name,
+                        file
                     )
                 },
                 timeout=180
@@ -257,115 +386,202 @@ def send_video(video_path, caption):
         result = response.json()
 
         if not result.get("ok"):
-            logging.error("Telegram API: %s", result)
+            logging.error(
+                "Telegram API error: %s",
+                result
+            )
             return False
 
-        # Если подпись длиннее лимита sendVideo,
-        # отправляем оставшуюся часть отдельным сообщением.
-        if len(caption) > 1024:
-            send_message(caption[1024:])
+        logging.info(
+            "Successfully sent %s",
+            media_type
+        )
 
-        logging.info("Видео успешно отправлено в группу")
+        # Отправляем остаток длинной подписи.
+        if len(caption) > 1024:
+            send_text(caption[1024:])
+
         return True
 
     except Exception as error:
-        logging.error("Ошибка отправки видео: %s", error)
+
+        logging.error(
+            "Telegram sending error: %s",
+            error
+        )
+
         return False
 
 
-def send_message(text):
-    if not text:
-        return
+def send_text(text):
 
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    if not text:
+        return True
+
+    url = (
+        f"https://api.telegram.org/"
+        f"bot{BOT_TOKEN}/sendMessage"
+    )
 
     try:
-        requests.post(
+
+        response = requests.post(
             url,
             json={
                 "chat_id": GROUP_CHAT_ID,
                 "text": text
             },
             timeout=30
-        ).raise_for_status()
+        )
+
+        result = response.json()
+
+        if not result.get("ok"):
+            logging.error("Text sending failed: %s", result)
+            return False
+
+        return True
 
     except Exception as error:
-        logging.error("Ошибка отправки текста: %s", error)
+
+        logging.error("Text error: %s", error)
+        return False
 
 
-# --------------------------------------------------
-# ОСНОВНАЯ ЛОГИКА
-# --------------------------------------------------
+# ==========================================
+# MAIN
+# ==========================================
 
 def main():
+
     if not BOT_TOKEN or not GROUP_CHAT_ID:
-        logging.error("Не настроены секреты Telegram")
-        return
-
-    try:
-        posts = get_posts()
-    except Exception as error:
-        logging.error("Не удалось получить канал: %s", error)
-        return
-
-    seen = load_seen()
-
-    # При первом запуске запоминаем текущие публикации,
-    # чтобы не отправлять старые видео целой пачкой.
-    if seen is None:
-        seen = {post["id"] for post in posts}
-        save_seen(seen)
-        logging.info(
-            "Первый запуск: сохранены текущие публикации. "
-            "Ожидаем новые видео."
+        raise RuntimeError(
+            "BOT_TOKEN or GROUP_CHAT_ID is missing"
         )
+
+    posts = get_posts()
+
+    state = load_state()
+
+    # Первый запуск: сохраняем существующие публикации.
+    if state is None:
+
+        state = {
+            "seen": [
+                post["id"]
+                for post in posts
+            ],
+            "daily": {}
+        }
+
+        save_state(state)
+
+        logging.info(
+            "Initial setup complete. Existing posts ignored."
+        )
+
         return
 
-    new_posts = [
-        post for post in posts
-        if post["id"] not in seen
-    ]
+    today = datetime.now(TZ).date().isoformat()
 
-    # Обрабатываем от старых новых публикаций к свежим
-    new_posts.sort(
-        key=lambda post: int(post["id"].split("/")[-1])
+    daily = state["daily"]
+
+    if today not in daily:
+        daily[today] = []
+
+    seen = set(state["seen"])
+    sent_today = set(daily[today])
+
+    # Сначала старые, потом новые.
+    posts.sort(
+        key=lambda post: int(
+            post["id"].split("/")[-1]
+        )
     )
 
-    logging.info("Новых публикаций: %s", len(new_posts))
+    new_media = [
+        post for post in posts
+        if (
+            post["id"] not in seen
+            and post["media_type"] in ("video", "photo")
+        )
+    ]
 
-    for post in new_posts:
+    logging.info(
+        "New media publications: %s",
+        len(new_media)
+    )
+
+    remaining = (
+        MAX_DAILY_POSTS - len(sent_today)
+    )
+
+    if remaining <= 0:
+        logging.info("Daily limit reached")
+        save_state(state)
+        return
+
+    selected = new_media[:remaining]
+
+    for post in selected:
+
         post_id = post["id"]
-        video_url = post["video_url"]
 
-        if not video_url:
-            logging.info(
-                "Публикация %s: прямая ссылка на видео не найдена",
-                post_id
-            )
+        media_type = post["media_type"]
+        media_url = post["media_url"]
+
+        if not media_url:
             continue
 
-        video_path = download_video(video_url)
+        logging.info(
+            "Processing %s: %s",
+            media_type,
+            post_id
+        )
 
-        if not video_path:
+        path = download_media(
+            media_url,
+            media_type
+        )
+
+        if not path:
             continue
 
-        success = send_video(
-            video_path,
+        success = send_media(
+            path,
+            media_type,
             post["caption"]
         )
 
-        try:
-            video_path.unlink(missing_ok=True)
-        except Exception:
-            pass
+        path.unlink(missing_ok=True)
 
         if success:
+
             seen.add(post_id)
-            save_seen(seen)
+            sent_today.add(post_id)
+
+            state["seen"] = sorted(seen)
+            state["daily"][today] = sorted(sent_today)
+
+            save_state(state)
+
+            logging.info(
+                "Publication sent: %s",
+                post_id
+            )
 
         time.sleep(2)
 
-    logging.info("Проверка завершена")
+        if len(sent_today) >= MAX_DAILY_POSTS:
+            break
+
+    save_state(state)
+
+    logging.info(
+        "Finished. Sent today: %s/%s",
+        len(sent_today),
+        MAX_DAILY_POSTS
+    )
 
 
 if __name__ == "__main__":
