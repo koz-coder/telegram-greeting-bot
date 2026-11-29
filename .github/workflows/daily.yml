@@ -4,7 +4,6 @@ on:
   schedule:
     - cron: "0 4 * * *"
     - cron: "0 5 * * *"
-    - cron: "0 6 * * *"
     - cron: "0 15 * * *"
     - cron: "0 19 * * *"
 
@@ -17,7 +16,6 @@ on:
         options:
           - morning
           - currency
-          - news
           - weather
           - holiday
           - birthday_preview
@@ -73,41 +71,6 @@ jobs:
           GROUP_CHAT_ID: ${{ secrets.GROUP_CHAT_ID }}
           MESSAGE_TYPE: currency
         run: python daily_greeting.py
-
-  send-news:
-    if: |
-      (github.event_name == 'schedule' && github.event.schedule == '0 6 * * *') ||
-      (github.event_name == 'workflow_dispatch' && inputs.task == 'news')
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      - name: Send news
-        env:
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          GROUP_CHAT_ID: ${{ secrets.GROUP_CHAT_ID }}
-        run: python news.py
-
-      - name: Save news history
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add sent_news.json
-          if ! git diff --cached --quiet; then
-            git commit -m "Update sent news history"
-            git push origin HEAD:main
-          else
-            echo "No news history changes to save."
-          fi
 
   send-weather:
     if: |
