@@ -44,10 +44,58 @@ session.headers.update(HEADERS)
 
 
 # ==========================================
+# CLEAN CAPTION
+# ==========================================
+
+def clean_caption(caption):
+
+    # Удаляем ссылку на исходный канал
+    caption = re.sub(
+        r'https?://t\.me/militsya_uzbek/?',
+        '',
+        caption,
+        flags=re.IGNORECASE
+    )
+
+    # Удаляем короткую форму ссылки
+    caption = re.sub(
+        r'(?<!\w)t\.me/militsya_uzbek/?',
+        '',
+        caption,
+        flags=re.IGNORECASE
+    )
+
+    # Удаляем упоминание канала
+    caption = re.sub(
+        r'@militsya_uzbek',
+        '',
+        caption,
+        flags=re.IGNORECASE
+    )
+
+    # Убираем указательный эмодзи, оставшийся от ссылки
+    caption = re.sub(
+        r'(?m)^\s*👉\s*$',
+        '',
+        caption
+    )
+
+    # Убираем лишние пустые строки
+    caption = re.sub(
+        r'\n{3,}',
+        '\n\n',
+        caption
+    )
+
+    return caption.strip()
+
+
+# ==========================================
 # STATE
 # ==========================================
 
 def load_state():
+
     if not STATE_FILE.exists():
         return None
 
@@ -68,6 +116,7 @@ def load_state():
 
 
 def save_state(state):
+
     STATE_FILE.write_text(
         json.dumps(
             state,
@@ -90,6 +139,7 @@ def extract_media(message):
     )
 
     if photo:
+
         style = photo.get("style", "")
 
         match = re.search(
@@ -105,6 +155,7 @@ def extract_media(message):
     )
 
     if image:
+
         src = image.get("src")
 
         if src:
@@ -155,6 +206,7 @@ def extract_media(message):
         )
 
         if match:
+
             return (
                 "video",
                 match.group(0).replace("&amp;", "&")
@@ -241,7 +293,8 @@ def download_media(url, media_type):
         response.raise_for_status()
 
         content_type = response.headers.get(
-            "Content-Type", ""
+            "Content-Type",
+            ""
         ).lower()
 
         extension = (
@@ -255,10 +308,12 @@ def download_media(url, media_type):
                 "video" not in content_type
                 and ".mp4" not in url.lower()
             ):
+
                 logging.error(
                     "Not a video file: %s",
                     content_type
                 )
+
                 return None
 
         else:
@@ -275,10 +330,12 @@ def download_media(url, media_type):
                     )
                 )
             ):
+
                 logging.error(
                     "Not an image file: %s",
                     content_type
                 )
+
                 return None
 
         content_length = int(
@@ -286,7 +343,9 @@ def download_media(url, media_type):
         )
 
         if content_length > MAX_MEDIA_SIZE:
+
             logging.error("Media exceeds size limit")
+
             return None
 
         path = Path(
@@ -307,14 +366,19 @@ def download_media(url, media_type):
                 downloaded += len(chunk)
 
                 if downloaded > MAX_MEDIA_SIZE:
+
                     logging.error("Media too large")
+
                     path.unlink(missing_ok=True)
+
                     return None
 
                 file.write(chunk)
 
         if downloaded == 0:
+
             path.unlink(missing_ok=True)
+
             return None
 
         logging.info(
@@ -339,6 +403,9 @@ def download_media(url, media_type):
 # ==========================================
 
 def send_media(path, media_type, caption):
+
+    # Очищаем подпись от ссылки на канал
+    caption = clean_caption(caption)
 
     method = (
         "sendVideo"
@@ -380,13 +447,17 @@ def send_media(path, media_type, caption):
         result = response.json()
 
         if not result.get("ok"):
+
             logging.error(
                 "Telegram API error: %s",
                 result
             )
+
             return False
 
+        # Если текст длиннее лимита подписи
         if len(caption) > 1024:
+
             send_text(caption[1024:])
 
         logging.info(
@@ -405,6 +476,10 @@ def send_media(path, media_type, caption):
 
         return False
 
+
+# ==========================================
+# SEND TEXT
+# ==========================================
 
 def send_text(text):
 
@@ -433,7 +508,10 @@ def send_text(text):
 
     except Exception as error:
 
-        logging.error("Text sending error: %s", error)
+        logging.error(
+            "Text sending error: %s",
+            error
+        )
 
         return False
 
@@ -446,8 +524,10 @@ def test_one_media(posts):
 
     candidates = [
         post for post in posts
-        if post["media_type"] in ("video", "photo")
-        and post["media_url"]
+        if (
+            post["media_type"] in ("video", "photo")
+            and post["media_url"]
+        )
     ]
 
     candidates.sort(
@@ -458,9 +538,11 @@ def test_one_media(posts):
     )
 
     if not candidates:
+
         logging.error(
-            "No media publications with downloadable URLs found"
+            "No media publications found"
         )
+
         return
 
     post = candidates[0]
@@ -477,7 +559,9 @@ def test_one_media(posts):
     )
 
     if not path:
+
         logging.error("TEST: download failed")
+
         return
 
     try:
@@ -494,6 +578,7 @@ def test_one_media(posts):
         )
 
     finally:
+
         path.unlink(missing_ok=True)
 
 
@@ -504,20 +589,23 @@ def test_one_media(posts):
 def main():
 
     if not BOT_TOKEN or not GROUP_CHAT_ID:
+
         raise RuntimeError(
             "BOT_TOKEN or GROUP_CHAT_ID is missing"
         )
 
     posts = get_posts()
 
-    # Ручной тест не меняет историю и лимиты.
+    # Ручной запуск: тест одной публикации
     if TEST_ONE_MEDIA:
+
         test_one_media(posts)
+
         return
 
     state = load_state()
 
-    # Первый запуск: запоминаем старые публикации.
+    # Первый запуск: сохраняем старые публикации
     if state is None:
 
         state = {
@@ -544,9 +632,10 @@ def main():
         daily[today] = []
 
     seen = set(state["seen"])
+
     sent_today = set(daily[today])
 
-    # Самые свежие публикации обрабатываем первыми.
+    # Сначала самые свежие публикации
     posts.sort(
         key=lambda post: int(
             post["id"].split("/")[-1]
@@ -571,8 +660,11 @@ def main():
     remaining = MAX_DAILY_POSTS - len(sent_today)
 
     if remaining <= 0:
+
         logging.info("Daily limit reached")
+
         save_state(state)
+
         return
 
     for post in new_media[:remaining]:
@@ -602,14 +694,17 @@ def main():
             )
 
         finally:
+
             path.unlink(missing_ok=True)
 
         if success:
 
             seen.add(post_id)
+
             sent_today.add(post_id)
 
             state["seen"] = sorted(seen)
+
             state["daily"][today] = sorted(sent_today)
 
             save_state(state)
