@@ -19,6 +19,7 @@ CHANNEL_URL = f"https://t.me/s/{CHANNEL}"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 GROUP_CHAT_ID = os.getenv("GROUP_CHAT_ID")
+
 TEST_ONE_MEDIA = os.getenv("TEST_ONE_MEDIA") == "true"
 
 STATE_FILE = Path("channel_seen.json")
@@ -57,9 +58,8 @@ def clean_caption(caption):
         flags=re.IGNORECASE
     )
 
-    # Удаляем короткую форму ссылки
     caption = re.sub(
-        r'(?<!\w)t\.me/militsya_uzbek/?',
+        r't\.me/militsya_uzbek/?',
         '',
         caption,
         flags=re.IGNORECASE
@@ -73,7 +73,7 @@ def clean_caption(caption):
         flags=re.IGNORECASE
     )
 
-    # Убираем указательный эмодзи, оставшийся от ссылки
+    # Удаляем отдельный указательный эмодзи
     caption = re.sub(
         r'(?m)^\s*👉\s*$',
         '',
@@ -404,7 +404,6 @@ def download_media(url, media_type):
 
 def send_media(path, media_type, caption):
 
-    # Очищаем подпись от ссылки на канал
     caption = clean_caption(caption)
 
     method = (
@@ -455,7 +454,6 @@ def send_media(path, media_type, caption):
 
             return False
 
-        # Если текст длиннее лимита подписи
         if len(caption) > 1024:
 
             send_text(caption[1024:])
@@ -539,9 +537,7 @@ def test_one_media(posts):
 
     if not candidates:
 
-        logging.error(
-            "No media publications found"
-        )
+        logging.error("No media publications found")
 
         return
 
@@ -596,7 +592,7 @@ def main():
 
     posts = get_posts()
 
-    # Ручной запуск: тест одной публикации
+    # Ручной запуск: отправляем одну публикацию
     if TEST_ONE_MEDIA:
 
         test_one_media(posts)
@@ -635,7 +631,7 @@ def main():
 
     sent_today = set(daily[today])
 
-    # Сначала самые свежие публикации
+    # Самые свежие публикации первыми
     posts.sort(
         key=lambda post: int(
             post["id"].split("/")[-1]
