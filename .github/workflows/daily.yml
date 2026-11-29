@@ -26,6 +26,7 @@ permissions:
   contents: write
 
 jobs:
+
   send-morning-greeting:
     if: |
       (github.event_name == 'schedule' && github.event.schedule == '5 4 * * *') ||
