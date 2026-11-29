@@ -26,7 +26,6 @@ permissions:
   contents: write
 
 jobs:
-
   send-morning-greeting:
     if: |
       (github.event_name == 'schedule' && github.event.schedule == '5 4 * * *') ||
@@ -93,7 +92,6 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Send news
-        run: python news.py
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           GROUP_CHAT_ID: ${{ secrets.GROUP_CHAT_ID }}
