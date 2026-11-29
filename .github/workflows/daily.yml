@@ -94,3 +94,90 @@ jobs:
       - name: Send news
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          GROUP_CHAT_ID: ${{ secrets.GROUP_CHAT_ID }}
+        run: python news.py
+
+      - name: Save news history
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add sent_news.json
+          git diff --cached --quiet || git commit -m "Update sent news history"
+          git push
+
+  send-weather:
+    if: |
+      (github.event_name == 'schedule' && github.event.schedule == '35 15 * * *') ||
+      (github.event_name == 'workflow_dispatch' && inputs.task == 'weather')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Send weather forecast
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          GROUP_CHAT_ID: ${{ secrets.GROUP_CHAT_ID }}
+        run: python weather.py
+
+  send-holiday-greeting:
+    if: |
+      (github.event_name == 'schedule' && github.event.schedule == '45 19 * * *') ||
+      (github.event_name == 'workflow_dispatch' && inputs.task == 'holiday')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Send holiday greeting
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          GROUP_CHAT_ID: ${{ secrets.GROUP_CHAT_ID }}
+          MESSAGE_TYPE: holiday
+        run: python daily_greeting.py
+
+  birthday-preview:
+    if: github.event_name == 'workflow_dispatch' && inputs.task == 'birthday_preview'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Generate birthday preview
+        run: python birthday_greetings.py preview --name "Козимжон"
+
+      - name: Upload birthday preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: birthday-preview
+          path: birthday_cache/
+          if-no-files-found: error
