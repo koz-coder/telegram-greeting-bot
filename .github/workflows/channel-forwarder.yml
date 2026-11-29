@@ -36,10 +36,11 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           GROUP_CHAT_ID: ${{ secrets.GROUP_CHAT_ID }}
+          TEST_ONE_MEDIA: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
         run: python channel_forwarder.py
 
       - name: Save processed posts
-        if: always()
+        if: always() && github.event_name == 'schedule'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
