@@ -21,8 +21,9 @@ SENT_FILE = BASE_DIR / "birthday_sent.json"
 
 TZ = ZoneInfo("Asia/Tashkent")
 
-WIDTH = 1080
-HEIGHT = 1350
+WIDTH = 2160
+HEIGHT = 2700
+SCALE = 2
 
 logging.basicConfig(level=logging.INFO)
 
@@ -207,44 +208,67 @@ def get_message(person, year):
 # =====================================================
 
 def create_background(person, year):
-
-    # Сдержанная палитра: разные оттенки, без случайных украшений.
+    """Создаёт фон в нативном разрешении 4K с мягким светом и золотой отделкой."""
     rng = random.Random(f"{person['name']}-{year}-premium")
     design = rng.choice(DESIGNS)
 
     image = Image.new("RGB", (WIDTH, HEIGHT))
     draw = ImageDraw.Draw(image)
 
+    # Глубокий вертикальный градиент.
     for y in range(HEIGHT):
         t = y / max(HEIGHT - 1, 1)
+        eased = t * t * (3 - 2 * t)
         color = tuple(
-            int(
-                design["top"][i] * (1 - t)
-                + design["bottom"][i] * t
-            )
+            int(design["top"][i] * (1 - eased) + design["bottom"][i] * eased)
             for i in range(3)
         )
         draw.line((0, y, WIDTH, y), fill=color)
 
-    # Едва заметное центральное свечение, без блёсток и фигур.
+    # Большое мягкое свечение за центральной композицией.
     glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
     glow_draw = ImageDraw.Draw(glow)
     glow_draw.ellipse(
-        (170, 230, 910, 1030),
-        fill=(*design["accent"], 20)
+        (260, 300, 1900, 2150),
+        fill=(*design["accent"], 34)
     )
-    glow = glow.filter(ImageFilter.GaussianBlur(190))
+    glow = glow.filter(ImageFilter.GaussianBlur(300))
     image = Image.alpha_composite(image.convert("RGBA"), glow)
 
-    draw = ImageDraw.Draw(image)
+    # Едва заметная фактура и затемнение по краям.
+    texture = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    texture_draw = ImageDraw.Draw(texture)
+    for y in range(0, HEIGHT, 12):
+        texture_draw.line((0, y, WIDTH, y), fill=(255, 255, 255, 2), width=1)
+    texture = texture.filter(ImageFilter.GaussianBlur(1.2))
+    image = Image.alpha_composite(image, texture)
 
-    # Тонкая рамка и короткий разделитель — минималистичное оформление.
+    draw = ImageDraw.Draw(image)
+    accent = design["accent"]
+
+    # Двойная тонкая рамка.
     draw.rounded_rectangle(
-        (42, 42, WIDTH - 42, HEIGHT - 42),
-        radius=22,
-        outline=(*design["accent"], 150),
+        (64, 64, WIDTH - 64, HEIGHT - 64),
+        radius=46,
+        outline=(*accent, 190),
+        width=3
+    )
+    draw.rounded_rectangle(
+        (86, 86, WIDTH - 86, HEIGHT - 86),
+        radius=38,
+        outline=(*accent, 65),
         width=2
     )
+
+    # Деликатные угловые акценты.
+    for x, y, sx, sy in [
+        (125, 125, 1, 1),
+        (WIDTH - 125, 125, -1, 1),
+        (125, HEIGHT - 125, 1, -1),
+        (WIDTH - 125, HEIGHT - 125, -1, -1),
+    ]:
+        draw.line((x, y, x + 105 * sx, y), fill=(*accent, 150), width=3)
+        draw.line((x, y, x, y + 105 * sy), fill=(*accent, 150), width=3)
 
     return image, design
 
@@ -326,93 +350,63 @@ def get_card_wish(person):
 
 
 def create_card(person, target_date, output_path):
-
-    image, design = create_background(
-        person,
-        target_date.year
-    )
-
+    """Рисует персональную открытку 2160×2700 px без последующего увеличения."""
+    image, design = create_background(person, target_date.year)
     draw = ImageDraw.Draw(image)
     accent = design["accent"]
     main_text = design["text"]
 
-    # Верхняя подпись
-    heading_font = load_font(30, True)
-    centered_text(
-        draw,
-        "С ДНЁМ РОЖДЕНИЯ",
-        155,
-        heading_font,
-        accent
-    )
+    # Заголовок и декоративный разделитель.
+    centered_text(draw, "С ДНЁМ РОЖДЕНИЯ", 300, load_font(58, True), accent)
+    draw.line((650, 450, 1510, 450), fill=(*accent, 190), width=3)
+    draw.ellipse((1070, 438, 1090, 458), fill=accent)
 
-    # Тонкий разделитель под заголовком
-    draw.line(
-        (390, 225, 690, 225),
-        fill=(*accent, 180),
-        width=2
-    )
-
-    # Имя — главный акцент композиции
+    # Имя — главный визуальный акцент.
     name = person["name"]
-    name_font = load_font(76, True)
-
-    # Уменьшаем шрифт для длинных имён, чтобы они не выходили за поля.
-    while draw.textlength(name, font=name_font) > 900:
+    name_font = load_font(150, True)
+    while draw.textlength(name, font=name_font) > 1850 and name_font.size > 90:
         name_font = load_font(name_font.size - 4, True)
+    centered_text(draw, name, 860, name_font, main_text)
 
-    centered_text(
-        draw,
-        name,
-        440,
-        name_font,
-        main_text
-    )
-
-    age = calculate_age(
-        person["birth_date"],
-        target_date
-    )
+    # Возраст в отдельной изящной плашке.
+    age = calculate_age(person["birth_date"], target_date)
     age_text = f"{age} {age_suffix(age)}"
-
-    centered_text(
-        draw,
+    badge_box = (790, 1120, 1370, 1285)
+    draw.rounded_rectangle(
+        badge_box,
+        radius=82,
+        outline=(*accent, 205),
+        width=3
+    )
+    age_font = load_font(72, True)
+    bbox = draw.textbbox((0, 0), age_text, font=age_font)
+    age_w = bbox[2] - bbox[0]
+    age_h = bbox[3] - bbox[1]
+    draw.text(
+        ((WIDTH - age_w) // 2, 1155 - bbox[1]),
         age_text,
-        555,
-        load_font(38),
-        accent
+        font=age_font,
+        fill=accent
     )
 
-    # Короткое пожелание, без шаблонных лозунгов и лишних украшений.
+    # Короткое персональное пожелание в широкой текстовой зоне.
     wish = get_card_wish(person)
-    wish_font = load_font(30)
-    lines = wrap_text(draw, wish, wish_font, 760)
-
-    line_height = 52
-    start_y = 770 - ((len(lines) - 1) * line_height) // 2
-
+    wish_font = load_font(58)
+    lines = wrap_text(draw, wish, wish_font, 1580)
+    line_height = 94
+    start_y = 1580 - ((len(lines) - 1) * line_height) // 2
     for index, line in enumerate(lines):
         centered_text(
-            draw,
-            line,
-            start_y + index * line_height,
-            wish_font,
-            main_text
+            draw, line, start_y + index * line_height,
+            wish_font, main_text
         )
 
-    # Подпись отделена большим свободным пространством.
-    centered_text(
-        draw,
-        "С любовью, папа",
-        1135,
-        load_font(30),
-        accent
-    )
+    # Подпись и финальный разделитель.
+    draw.line((760, 2220, 1400, 2220), fill=(*accent, 115), width=2)
+    centered_text(draw, "С любовью, папа", 2290, load_font(58), accent)
 
-    image.convert("RGB").save(
-        output_path,
-        quality=95
-    )
+    # PNG — без потерь качества; Telegram получит исходное изображение.
+    image.convert("RGB").save(output_path, format="PNG", optimize=True)
 
 
 # =====================================================
@@ -428,7 +422,7 @@ def prepare_person(person, target_date, force=False):
 
     filename = f"{person['name']}_{target_date.year}"
 
-    image_path = CACHE_DIR / f"{filename}.jpg"
+    image_path = CACHE_DIR / f"{filename}.png"
     text_path = CACHE_DIR / f"{filename}.json"
 
     if image_path.exists() and text_path.exists() and not force:
@@ -619,7 +613,7 @@ def send_today():
 
         filename = f"{name}_{today.year}"
 
-        image_path = CACHE_DIR / f"{filename}.jpg"
+        image_path = CACHE_DIR / f"{filename}.png"
         text_path = CACHE_DIR / f"{filename}.json"
 
         if not image_path.exists() or not text_path.exists():
