@@ -20,8 +20,6 @@ CHANNEL_URL = f"https://t.me/s/{CHANNEL}"
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 GROUP_CHAT_ID = os.getenv("GROUP_CHAT_ID")
 
-TEST_ONE_MEDIA = os.getenv("TEST_ONE_MEDIA") == "true"
-
 STATE_FILE = Path("channel_seen.json")
 TZ = ZoneInfo("Asia/Tashkent")
 
@@ -50,7 +48,6 @@ session.headers.update(HEADERS)
 
 def clean_caption(caption):
 
-    # Удаляем ссылку на исходный канал
     caption = re.sub(
         r'https?://t\.me/militsya_uzbek/?',
         '',
@@ -65,7 +62,6 @@ def clean_caption(caption):
         flags=re.IGNORECASE
     )
 
-    # Удаляем упоминание канала
     caption = re.sub(
         r'@militsya_uzbek',
         '',
@@ -73,14 +69,12 @@ def clean_caption(caption):
         flags=re.IGNORECASE
     )
 
-    # Удаляем отдельный указательный эмодзи
     caption = re.sub(
         r'(?m)^\s*👉\s*$',
         '',
         caption
     )
 
-    # Убираем лишние пустые строки
     caption = re.sub(
         r'\n{3,}',
         '\n\n',
@@ -399,6 +393,49 @@ def download_media(url, media_type):
 
 
 # ==========================================
+# SEND TEXT
+# ==========================================
+
+def send_text(text):
+
+    if not text:
+        return True
+
+    url = (
+        f"https://api.telegram.org/"
+        f"bot{BOT_TOKEN}/sendMessage"
+    )
+
+    try:
+
+        response = requests.post(
+            url,
+            json={
+                "chat_id": GROUP_CHAT_ID,
+                "text": text
+            },
+            timeout=30
+        )
+
+        result = response.json()
+
+        if not result.get("ok"):
+            logging.error("Text sending failed: %s", result)
+            return False
+
+        return True
+
+    except Exception as error:
+
+        logging.error(
+            "Text sending error: %s",
+            error
+        )
+
+        return False
+
+
+# ==========================================
 # SEND MEDIA
 # ==========================================
 
@@ -456,7 +493,8 @@ def send_media(path, media_type, caption):
 
         if len(caption) > 1024:
 
-            send_text(caption[1024:])
+            if not send_text(caption[1024:]):
+                logging.error("Remaining caption was not sent")
 
         logging.info(
             "Successfully sent %s",
@@ -476,109 +514,6 @@ def send_media(path, media_type, caption):
 
 
 # ==========================================
-# SEND TEXT
-# ==========================================
-
-def send_text(text):
-
-    if not text:
-        return True
-
-    url = (
-        f"https://api.telegram.org/"
-        f"bot{BOT_TOKEN}/sendMessage"
-    )
-
-    try:
-
-        response = requests.post(
-            url,
-            json={
-                "chat_id": GROUP_CHAT_ID,
-                "text": text
-            },
-            timeout=30
-        )
-
-        result = response.json()
-
-        return result.get("ok", False)
-
-    except Exception as error:
-
-        logging.error(
-            "Text sending error: %s",
-            error
-        )
-
-        return False
-
-
-# ==========================================
-# TEST MODE
-# ==========================================
-
-def test_one_media(posts):
-
-    candidates = [
-        post for post in posts
-        if (
-            post["media_type"] in ("video", "photo")
-            and post["media_url"]
-        )
-    ]
-
-    candidates.sort(
-        key=lambda post: int(
-            post["id"].split("/")[-1]
-        ),
-        reverse=True
-    )
-
-    if not candidates:
-
-        logging.error("No media publications found")
-
-        return
-
-    post = candidates[0]
-
-    logging.info(
-        "TEST: selected %s (%s)",
-        post["id"],
-        post["media_type"]
-    )
-
-    path = download_media(
-        post["media_url"],
-        post["media_type"]
-    )
-
-    if not path:
-
-        logging.error("TEST: download failed")
-
-        return
-
-    try:
-
-        success = send_media(
-            path,
-            post["media_type"],
-            post["caption"]
-        )
-
-        logging.info(
-            "TEST: sending result: %s",
-            success
-        )
-
-    finally:
-
-        path.unlink(missing_ok=True)
-
-
-# ==========================================
 # MAIN
 # ==========================================
 
@@ -592,16 +527,9 @@ def main():
 
     posts = get_posts()
 
-    # Ручной запуск: отправляем одну публикацию
-    if TEST_ONE_MEDIA:
-
-        test_one_media(posts)
-
-        return
-
     state = load_state()
 
-    # Первый запуск: сохраняем старые публикации
+    # Первый запуск: запоминаем старые публикации
     if state is None:
 
         state = {
