@@ -42,6 +42,6 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add channel_seen.json
+          git add -f channel_seen.json 2>/dev/null || true
           git diff --cached --quiet || git commit -m "Update forwarded channel posts"
           git push
