@@ -3,12 +3,13 @@ import logging
 import os
 import re
 import time
-from datetime import datetime
 from pathlib import Path
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import requests
 from bs4 import BeautifulSoup
+
 
 # ==========================================
 # SETTINGS
@@ -21,13 +22,11 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 GROUP_CHAT_ID = os.getenv("GROUP_CHAT_ID")
 
 STATE_FILE = Path("channel_seen.json")
+
 TZ = ZoneInfo("Asia/Tashkent")
 
-MAX_DAILY_POSTS = 2
 MAX_MEDIA_SIZE = 49 * 1024 * 1024
-
-# GitHub automatically provides this variable
-MANUAL_CHECK = os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
+MAX_ALBUM_SIZE = 10
 
 HEADERS = {
     "User-Agent": (
@@ -46,7 +45,7 @@ session.headers.update(HEADERS)
 
 
 # ==========================================
-# CLEAN CAPTION
+# CAPTION CLEANING
 # ==========================================
 
 def clean_caption(caption):
@@ -78,9 +77,73 @@ def clean_caption(caption):
         caption
     )
 
-    caption = re.sub(r'\n{3,}', '\n\n', caption)
+    caption = re.sub(
+        r'\n{3,}',
+        '\n\n',
+        caption
+    )
 
     return caption.strip()
+
+
+# ==========================================
+# ADVERTISEMENT FILTER
+# ==========================================
+
+def is_advertisement(caption, links):
+
+    text = caption.lower().strip()
+
+    # Явная рекламная маркировка
+    explicit_patterns = [
+        r'(^|\n)\s*реклама\s*($|[:\n])',
+        r'(^|\n)\s*рекламный пост',
+        r'(^|\n)\s*advertisement\b',
+        r'(^|\n)\s#ad\b',
+        r'#реклама\b',
+        r'#рекламa\b'
+    ]
+
+    for pattern in explicit_patterns:
+
+        if re.search(pattern, text):
+            logging.info("Advertisement skipped")
+            return True
+
+    # Коммерческие признаки вместе со ссылкой
+    commercial_words = [
+        "купить",
+        "заказать",
+        "скидка",
+        "промокод",
+        "доставка",
+        "магазин",
+        "интернет-магазин",
+        "стоимость",
+        "цена",
+        "акция",
+        "покупайте",
+        "приобретайте",
+        "оптовая продажа"
+    ]
+
+    has_commercial_words = any(
+        word in text
+        for word in commercial_words
+    )
+
+    has_external_links = any(
+        "t.me/militsya_uzbek" not in link.lower()
+        for link in links
+    )
+
+    if has_commercial_words and has_external_links:
+
+        logging.info("Commercial publication skipped")
+
+        return True
+
+    return False
 
 
 # ==========================================
@@ -97,14 +160,13 @@ def load_state():
     )
 
     if isinstance(data, list):
+
         return {
-            "seen": data,
-            "daily": {}
+            "seen": data
         }
 
     return {
-        "seen": data.get("seen", []),
-        "daily": data.get("daily", {})
+        "seen": data.get("seen", [])
     }
 
 
@@ -121,17 +183,17 @@ def save_state(state):
 
 
 # ==========================================
-# MEDIA EXTRACTION
+# EXTRACT MEDIA FROM ONE MESSAGE
 # ==========================================
 
-def extract_media(message):
+def extract_message_media(message):
 
-    # PHOTO
-    photo = message.select_one(
+    media = []
+
+    # PHOTOS
+    for photo in message.select(
         ".tgme_widget_message_photo"
-    )
-
-    if photo:
+    ):
 
         style = photo.get("style", "")
 
@@ -141,20 +203,13 @@ def extract_media(message):
         )
 
         if match:
-            return "photo", match.group(1)
 
-    image = message.select_one(
-        ".tgme_widget_message_photo img"
-    )
+            media.append({
+                "type": "photo",
+                "url": match.group(1)
+            })
 
-    if image:
-
-        src = image.get("src")
-
-        if src:
-            return "photo", src
-
-    # VIDEO
+    # VIDEO ELEMENTS
     selectors = [
         "video[src]",
         "video source[src]",
@@ -165,24 +220,27 @@ def extract_media(message):
 
     for selector in selectors:
 
-        element = message.select_one(selector)
+        for element in message.select(selector):
 
-        if not element:
-            continue
+            for attribute in (
+                "src",
+                "data-src",
+                "data-video",
+                "data-video-src"
+            ):
 
-        for attribute in (
-            "src",
-            "data-src",
-            "data-video",
-            "data-video-src"
-        ):
+                value = element.get(attribute)
 
-            value = element.get(attribute)
+                if value and value.startswith("http"):
 
-            if value and value.startswith("http"):
-                return "video", value
+                    media.append({
+                        "type": "video",
+                        "url": value.replace("&amp;", "&")
+                    })
 
-    # MP4 fallback
+                    break
+
+    # MP4 FALLBACK
     html = str(message)
 
     patterns = [
@@ -192,20 +250,104 @@ def extract_media(message):
 
     for pattern in patterns:
 
-        match = re.search(
+        for match in re.findall(
             pattern,
             html,
             re.IGNORECASE
+        ):
+
+            media.append({
+                "type": "video",
+                "url": match.replace("&amp;", "&")
+            })
+
+    # Remove duplicate URLs
+    unique = []
+    used = set()
+
+    for item in media:
+
+        if item["url"] not in used:
+
+            used.add(item["url"])
+            unique.append(item)
+
+    return unique
+
+
+# ==========================================
+# EXTRACT POST
+# ==========================================
+
+def extract_post(messages):
+
+    post_ids = []
+    all_media = []
+    captions = []
+    links = []
+
+    for message in messages:
+
+        post_id = message.get("data-post")
+
+        if post_id:
+            post_ids.append(post_id)
+
+        text_element = message.select_one(
+            ".tgme_widget_message_text"
         )
 
-        if match:
+        if text_element:
 
-            return (
-                "video",
-                match.group(0).replace("&amp;", "&")
+            caption = text_element.get_text(
+                "\n",
+                strip=True
             )
 
-    return None, None
+            if caption:
+                captions.append(caption)
+
+            for anchor in text_element.select("a[href]"):
+
+                links.append(
+                    anchor.get("href", "")
+                )
+
+        all_media.extend(
+            extract_message_media(message)
+        )
+
+    if not post_ids:
+        return None
+
+    # Remove duplicate media
+    unique_media = []
+    used_urls = set()
+
+    for item in all_media:
+
+        if item["url"] not in used_urls:
+
+            used_urls.add(item["url"])
+            unique_media.append(item)
+
+    caption = max(
+        captions,
+        key=len,
+        default=""
+    )
+
+    caption = clean_caption(caption)
+
+    if is_advertisement(caption, links):
+        return None
+
+    return {
+        "id": "|".join(sorted(post_ids)),
+        "post_ids": post_ids,
+        "caption": caption,
+        "media": unique_media
+    }
 
 
 # ==========================================
@@ -214,7 +356,7 @@ def extract_media(message):
 
 def get_posts():
 
-    logging.info("Opening channel: %s", CHANNEL_URL)
+    logging.info("Opening channel")
 
     response = session.get(
         CHANNEL_URL,
@@ -229,87 +371,87 @@ def get_posts():
     )
 
     posts = []
+    processed = set()
 
     for wrap in soup.select(
         ".tgme_widget_message_wrap"
     ):
 
-        message = wrap.select_one(
-            ".tgme_widget_message"
+        grouped = wrap.find_parent(
+            class_="tgme_widget_message_grouped_wrap"
         )
 
-        if not message:
+        if grouped:
+
+            group_key = id(grouped)
+
+            if group_key in processed:
+                continue
+
+            processed.add(group_key)
+
+            messages = grouped.select(
+                ".tgme_widget_message"
+            )
+
+        else:
+
+            message = wrap.select_one(
+                ".tgme_widget_message"
+            )
+
+            messages = [message] if message else []
+
+        if not messages:
             continue
 
-        post_id = message.get("data-post")
+        post = extract_post(messages)
 
-        if not post_id:
-            continue
+        if post and post["media"]:
 
-        text_element = message.select_one(
-            ".tgme_widget_message_text"
-        )
+            posts.append(post)
 
-        caption = (
-            text_element.get_text("\n", strip=True)
-            if text_element else ""
-        )
-
-        media_type, media_url = extract_media(message)
-
-        posts.append({
-            "id": post_id,
-            "caption": caption,
-            "media_type": media_type,
-            "media_url": media_url
-        })
-
-    logging.info("Posts found: %s", len(posts))
+    logging.info(
+        "Media publications found: %s",
+        len(posts)
+    )
 
     return posts
 
 
 # ==========================================
-# POST SORTING
+# POST ORDER
 # ==========================================
 
 def post_number(post):
 
-    try:
-        return int(post["id"].split("/")[-1])
-    except (ValueError, IndexError):
-        return 0
+    numbers = []
 
+    for post_id in post["post_ids"]:
 
-def media_posts(posts):
+        try:
+            numbers.append(
+                int(post_id.split("/")[-1])
+            )
 
-    result = [
-        post for post in posts
-        if (
-            post["media_type"] in ("video", "photo")
-            and post["media_url"]
-        )
-    ]
+        except (ValueError, IndexError):
+            pass
 
-    return sorted(
-        result,
-        key=post_number,
-        reverse=True
-    )
+    return min(numbers) if numbers else 0
 
 
 # ==========================================
 # DOWNLOAD MEDIA
 # ==========================================
 
-def download_media(url, media_type):
+def download_media(item, index):
 
     path = None
 
     try:
 
         response = session.get(
-            url,
+            item["url"],
             stream=True,
             timeout=(20, 90)
         )
@@ -321,31 +463,24 @@ def download_media(url, media_type):
             ""
         ).lower()
 
-        extension = (
-            ".mp4" if media_type == "video"
-            else ".jpg"
-        )
+        media_type = item["type"]
 
         if media_type == "video":
 
             if (
                 "video" not in content_type
-                and ".mp4" not in url.lower()
+                and ".mp4" not in item["url"].lower()
             ):
-
-                logging.error(
-                    "Not a video file: %s",
-                    content_type
-                )
-
                 return None
+
+            extension = ".mp4"
 
         else:
 
             if (
                 "image" not in content_type
                 and not any(
-                    ext in url.lower()
+                    ext in item["url"].lower()
                     for ext in (
                         ".jpg",
                         ".jpeg",
@@ -354,26 +489,22 @@ def download_media(url, media_type):
                     )
                 )
             ):
-
-                logging.error(
-                    "Not an image file: %s",
-                    content_type
-                )
-
                 return None
 
+            extension = ".jpg"
+
         content_length = int(
-            response.headers.get("Content-Length", 0)
+            response.headers.get(
+                "Content-Length",
+                0
+            )
         )
 
         if content_length > MAX_MEDIA_SIZE:
-
-            logging.error("Media exceeds size limit")
-
             return None
 
         path = Path(
-            "/tmp/channel_media" + extension
+            f"/tmp/channel_media_{index}{extension}"
         )
 
         downloaded = 0
@@ -391,8 +522,6 @@ def download_media(url, media_type):
 
                 if downloaded > MAX_MEDIA_SIZE:
 
-                    logging.error("Media too large")
-
                     path.unlink(missing_ok=True)
 
                     return None
@@ -404,11 +533,6 @@ def download_media(url, media_type):
             path.unlink(missing_ok=True)
 
             return None
-
-        logging.info(
-            "Downloaded media: %s bytes",
-            downloaded
-        )
 
         return path
 
@@ -426,72 +550,18 @@ def download_media(url, media_type):
 
 
 # ==========================================
-# SEND TEXT
+# SEND SINGLE MEDIA
 # ==========================================
 
-def send_text(text):
-
-    if not text:
-        return True
-
-    url = (
-        f"https://api.telegram.org/"
-        f"bot{BOT_TOKEN}/sendMessage"
-    )
-
-    try:
-
-        response = requests.post(
-            url,
-            json={
-                "chat_id": GROUP_CHAT_ID,
-                "text": text
-            },
-            timeout=30
-        )
-
-        result = response.json()
-
-        if not result.get("ok"):
-
-            logging.error(
-                "Text sending failed: %s",
-                result
-            )
-
-            return False
-
-        return True
-
-    except Exception as error:
-
-        logging.error(
-            "Text sending error: %s",
-            error
-        )
-
-        return False
-
-
-# ==========================================
-# SEND MEDIA
-# ==========================================
-
-def send_media(path, media_type, caption):
-
-    caption = clean_caption(caption)
+def send_single(path, item, caption):
 
     method = (
         "sendVideo"
-        if media_type == "video"
+        if item["type"] == "video"
         else "sendPhoto"
     )
 
-    field = (
-        "video"
-        if media_type == "video"
-        else "photo"
-    )
+    field = item["type"]
 
     url = (
         f"https://api.telegram.org/"
@@ -523,28 +593,18 @@ def send_media(path, media_type, caption):
         if not result.get("ok"):
 
             logging.error(
-                "Telegram API error: %s",
+                "Telegram send error: %s",
                 result
             )
 
             return False
-
-        if len(caption) > 1024:
-
-            if not send_text(caption[1024:]):
-                logging.error("Remaining caption was not sent")
-
-        logging.info(
-            "Successfully sent %s",
-            media_type
-        )
 
         return True
 
     except Exception as error:
 
         logging.error(
-            "Sending error: %s",
+            "Single media error: %s",
             error
         )
 
@@ -552,202 +612,185 @@ def send_media(path, media_type, caption):
 
 
 # ==========================================
-# MANUAL CHECK
+# SEND ALBUM
 # ==========================================
 
-def manual_check(posts):
+def send_album(files, media_items, caption):
 
-    logging.info("Manual check mode")
-
-    available = media_posts(posts)
-
-    if not available:
-
-        message = (
-            "🔎 Проверка Telegram-канала завершена.\n\n"
-            "Новых публикаций с фото или видео "
-            "не найдено."
-        )
-
-        send_text(message)
-
-        logging.info("No media publications found")
-
-        return
-
-    # Send the newest media publication,
-    # even if it was sent previously.
-
-    post = available[0]
-
-    logging.info(
-        "Manual test selected: %s",
-        post["id"]
+    url = (
+        f"https://api.telegram.org/"
+        f"bot{BOT_TOKEN}/sendMediaGroup"
     )
 
-    path = download_media(
-        post["media_url"],
-        post["media_type"]
-    )
-
-    if not path:
-
-        send_text(
-            "⚠️ Публикация найдена, но скачать "
-            "фото или видео не удалось."
-        )
-
-        return
+    opened_files = []
 
     try:
 
-        success = send_media(
-            path,
-            post["media_type"],
-            post["caption"]
+        media_json = []
+        upload_files = {}
+
+        for index, (path, item) in enumerate(
+            zip(files, media_items)
+        ):
+
+            file_key = f"file{index}"
+
+            media_object = {
+                "type": item["type"],
+                "media": f"attach://{file_key}"
+            }
+
+            if index == 0 and caption:
+
+                media_object["caption"] = caption[:1024]
+
+            media_json.append(media_object)
+
+            file_handle = open(path, "rb")
+
+            opened_files.append(file_handle)
+
+            upload_files[file_key] = (
+                path.name,
+                file_handle
+            )
+
+        response = requests.post(
+            url,
+            data={
+                "chat_id": GROUP_CHAT_ID,
+                "media": json.dumps(media_json)
+            },
+            files=upload_files,
+            timeout=240
         )
+
+        result = response.json()
+
+        if not result.get("ok"):
+
+            logging.error(
+                "Album send error: %s",
+                result
+            )
+
+            return False
+
+        return True
+
+    except Exception as error:
+
+        logging.error(
+            "Album error: %s",
+            error
+        )
+
+        return False
 
     finally:
 
-        path.unlink(missing_ok=True)
-
-    if success:
-
-        send_text(
-            "✅ Проверка завершена. "
-            "Медиа из Telegram-канала успешно отправлено."
-        )
-
-    else:
-
-        send_text(
-            "⚠️ Публикация найдена, но отправить "
-            "её в группу не удалось."
-        )
+        for file_handle in opened_files:
+            file_handle.close()
 
 
 # ==========================================
-# SCHEDULED MODE
+# SEND PUBLICATION
 # ==========================================
 
-def scheduled_check(posts):
+def send_publication(post):
 
-    state = load_state()
+    media = post["media"]
 
-    # First scheduled run:
-    # remember existing posts and do not send old media.
+    caption = post["caption"]
 
-    if state is None:
+    downloaded = []
+    downloaded_items = []
 
-        state = {
-            "seen": [
-                post["id"]
-                for post in posts
-            ],
-            "daily": {}
-        }
+    try:
 
-        save_state(state)
+        for index, item in enumerate(media):
 
-        logging.info(
-            "Initial setup complete. Existing posts ignored."
-        )
-
-        return
-
-    today = datetime.now(TZ).date().isoformat()
-
-    daily = state["daily"]
-
-    if today not in daily:
-        daily[today] = []
-
-    seen = set(state["seen"])
-    sent_today = set(daily[today])
-
-    available = media_posts(posts)
-
-    new_media = [
-        post for post in available
-        if post["id"] not in seen
-    ]
-
-    logging.info(
-        "New media publications: %s",
-        len(new_media)
-    )
-
-    remaining = MAX_DAILY_POSTS - len(sent_today)
-
-    if remaining <= 0:
-
-        logging.info("Daily limit reached")
-
-        save_state(state)
-
-        return
-
-    for post in new_media[:remaining]:
-
-        post_id = post["id"]
-
-        logging.info(
-            "Processing %s: %s",
-            post["media_type"],
-            post_id
-        )
-
-        path = download_media(
-            post["media_url"],
-            post["media_type"]
-        )
-
-        if not path:
-            continue
-
-        try:
-
-            success = send_media(
-                path,
-                post["media_type"],
-                post["caption"]
+            path = download_media(
+                item,
+                index
             )
 
-        finally:
+            if not path:
 
+                logging.error(
+                    "Media download failed: %s",
+                    post["id"]
+                )
+
+                return False
+
+            downloaded.append(path)
+            downloaded_items.append(item)
+
+        if len(downloaded) == 1:
+
+            return send_single(
+                downloaded[0],
+                downloaded_items[0],
+                caption
+            )
+
+        # Telegram allows 2-10 files per album.
+        # Larger publications are split into albums.
+
+        first_chunk = True
+
+        for start in range(
+            0,
+            len(downloaded),
+            MAX_ALBUM_SIZE
+        ):
+
+            chunk_files = downloaded[
+                start:start + MAX_ALBUM_SIZE
+            ]
+
+            chunk_items = downloaded_items[
+                start:start + MAX_ALBUM_SIZE
+            ]
+
+            chunk_caption = (
+                caption if first_chunk else ""
+            )
+
+            if len(chunk_files) == 1:
+
+                success = send_single(
+                    chunk_files[0],
+                    chunk_items[0],
+                    chunk_caption
+                )
+
+            else:
+
+                success = send_album(
+                    chunk_files,
+                    chunk_items,
+                    chunk_caption
+                )
+
+            if not success:
+                return False
+
+            first_chunk = False
+
+            time.sleep(1)
+
+        return True
+
+    finally:
+
+        for path in downloaded:
             path.unlink(missing_ok=True)
 
-        if success:
-
-            seen.add(post_id)
-            sent_today.add(post_id)
-
-            state["seen"] = sorted(seen)
-            state["daily"][today] = sorted(sent_today)
-
-            save_state(state)
-
-            logging.info(
-                "Publication sent: %s",
-                post_id
-            )
-
-        time.sleep(2)
-
-        if len(sent_today) >= MAX_DAILY_POSTS:
-            break
-
-    save_state(state)
-
-    logging.info(
-        "Finished. Sent today: %s/%s",
-        len(sent_today),
-        MAX_DAILY_POSTS
-    )
-
 
 # ==========================================
-# MAIN
+# MAIN PROCESS
 # ==========================================
 
 def main():
@@ -760,13 +803,91 @@ def main():
 
     posts = get_posts()
 
-    if MANUAL_CHECK:
+    posts.sort(
+        key=post_number
+    )
 
-        manual_check(posts)
+    state = load_state()
 
-    else:
+    # First launch: save existing posts.
+    # Do not send the old channel archive.
 
-        scheduled_check(posts)
+    if state is None:
+
+        state = {
+            "seen": [
+                post_id
+                for post in posts
+                for post_id in post["post_ids"]
+            ]
+        }
+
+        save_state(state)
+
+        logging.info(
+            "Initial state created"
+        )
+
+        return
+
+    seen = set(state["seen"])
+
+    for post in posts:
+
+        # Handle partially processed albums:
+        # only send media belonging to unseen messages.
+
+        new_ids = [
+            post_id
+            for post_id in post["post_ids"]
+            if post_id not in seen
+        ]
+
+        if not new_ids:
+            continue
+
+        if len(new_ids) != len(post["post_ids"]):
+
+            # Avoid duplicating media already sent.
+            # A partially seen album is handled separately.
+            logging.info(
+                "Partially processed album: %s",
+                post["id"]
+            )
+
+        logging.info(
+            "Processing publication: %s",
+            post["id"]
+        )
+
+        success = send_publication(post)
+
+        if success:
+
+            for post_id in post["post_ids"]:
+                seen.add(post_id)
+
+            state["seen"] = sorted(seen)
+
+            save_state(state)
+
+            logging.info(
+                "Publication sent: %s",
+                post["id"]
+            )
+
+        else:
+
+            # Stop here to preserve publication order.
+            logging.error(
+                "Sending failed. Remaining queue postponed."
+            )
+
+            break
+
+        time.sleep(2)
+
+    save_state(state)
 
 
 if __name__ == "__main__":
