@@ -138,12 +138,23 @@ def get_message():
 
 
 async def main():
+
+    # ДИАГНОСТИКА ВРЕМЕНИ
+    now = datetime.now(TZ)
+    utc_now = datetime.now(ZoneInfo("UTC"))
+
+    print("=" * 45)
+    print("BOT EXECUTION DIAGNOSTICS")
+    print(f"Message type: {MESSAGE_TYPE}")
+    print(f"Tashkent time: {now.strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"UTC time: {utc_now.strftime('%Y-%m-%d %H:%M:%S')}")
+    print("=" * 45)
+
     if not BOT_TOKEN or not GROUP_CHAT_ID:
         raise ValueError(
             "Не заданы BOT_TOKEN и GROUP_CHAT_ID."
         )
 
-    now = datetime.now(TZ)
     bot = Bot(token=BOT_TOKEN)
 
     try:
