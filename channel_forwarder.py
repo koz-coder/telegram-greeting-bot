@@ -26,6 +26,9 @@ TZ = ZoneInfo("Asia/Tashkent")
 MAX_DAILY_POSTS = 2
 MAX_MEDIA_SIZE = 49 * 1024 * 1024
 
+# GitHub automatically provides this variable
+MANUAL_CHECK = os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
+
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -75,11 +78,7 @@ def clean_caption(caption):
         caption
     )
 
-    caption = re.sub(
-        r'\n{3,}',
-        '\n\n',
-        caption
-    )
+    caption = re.sub(r'\n{3,}', '\n\n', caption)
 
     return caption.strip()
 
@@ -271,10 +270,41 @@ def get_posts():
 
 
 # ==========================================
+# POST SORTING
+# ==========================================
+
+def post_number(post):
+
+    try:
+        return int(post["id"].split("/")[-1])
+    except (ValueError, IndexError):
+        return 0
+
+
+def media_posts(posts):
+
+    result = [
+        post for post in posts
+        if (
+            post["media_type"] in ("video", "photo")
+            and post["media_url"]
+        )
+    ]
+
+    return sorted(
+        result,
+        key=post_number,
+        reverse=True
+    )
+
+
+# ==========================================
 # DOWNLOAD MEDIA
 # ==========================================
 
 def download_media(url, media_type):
+
+    path = None
 
     try:
 
@@ -389,6 +419,9 @@ def download_media(url, media_type):
             error
         )
 
+        if path:
+            path.unlink(missing_ok=True)
+
         return None
 
 
@@ -420,7 +453,12 @@ def send_text(text):
         result = response.json()
 
         if not result.get("ok"):
-            logging.error("Text sending failed: %s", result)
+
+            logging.error(
+                "Text sending failed: %s",
+                result
+            )
+
             return False
 
         return True
@@ -514,22 +552,91 @@ def send_media(path, media_type, caption):
 
 
 # ==========================================
-# MAIN
+# MANUAL CHECK
 # ==========================================
 
-def main():
+def manual_check(posts):
 
-    if not BOT_TOKEN or not GROUP_CHAT_ID:
+    logging.info("Manual check mode")
 
-        raise RuntimeError(
-            "BOT_TOKEN or GROUP_CHAT_ID is missing"
+    available = media_posts(posts)
+
+    if not available:
+
+        message = (
+            "🔎 Проверка Telegram-канала завершена.\n\n"
+            "Новых публикаций с фото или видео "
+            "не найдено."
         )
 
-    posts = get_posts()
+        send_text(message)
+
+        logging.info("No media publications found")
+
+        return
+
+    # Send the newest media publication,
+    # even if it was sent previously.
+
+    post = available[0]
+
+    logging.info(
+        "Manual test selected: %s",
+        post["id"]
+    )
+
+    path = download_media(
+        post["media_url"],
+        post["media_type"]
+    )
+
+    if not path:
+
+        send_text(
+            "⚠️ Публикация найдена, но скачать "
+            "фото или видео не удалось."
+        )
+
+        return
+
+    try:
+
+        success = send_media(
+            path,
+            post["media_type"],
+            post["caption"]
+        )
+
+    finally:
+
+        path.unlink(missing_ok=True)
+
+    if success:
+
+        send_text(
+            "✅ Проверка завершена. "
+            "Медиа из Telegram-канала успешно отправлено."
+        )
+
+    else:
+
+        send_text(
+            "⚠️ Публикация найдена, но отправить "
+            "её в группу не удалось."
+        )
+
+
+# ==========================================
+# SCHEDULED MODE
+# ==========================================
+
+def scheduled_check(posts):
 
     state = load_state()
 
-    # Первый запуск: запоминаем старые публикации
+    # First scheduled run:
+    # remember existing posts and do not send old media.
+
     if state is None:
 
         state = {
@@ -556,24 +663,13 @@ def main():
         daily[today] = []
 
     seen = set(state["seen"])
-
     sent_today = set(daily[today])
 
-    # Самые свежие публикации первыми
-    posts.sort(
-        key=lambda post: int(
-            post["id"].split("/")[-1]
-        ),
-        reverse=True
-    )
+    available = media_posts(posts)
 
     new_media = [
-        post for post in posts
-        if (
-            post["id"] not in seen
-            and post["media_type"] in ("video", "photo")
-            and post["media_url"]
-        )
+        post for post in available
+        if post["id"] not in seen
     ]
 
     logging.info(
@@ -624,11 +720,9 @@ def main():
         if success:
 
             seen.add(post_id)
-
             sent_today.add(post_id)
 
             state["seen"] = sorted(seen)
-
             state["daily"][today] = sorted(sent_today)
 
             save_state(state)
@@ -650,6 +744,29 @@ def main():
         len(sent_today),
         MAX_DAILY_POSTS
     )
+
+
+# ==========================================
+# MAIN
+# ==========================================
+
+def main():
+
+    if not BOT_TOKEN or not GROUP_CHAT_ID:
+
+        raise RuntimeError(
+            "BOT_TOKEN or GROUP_CHAT_ID is missing"
+        )
+
+    posts = get_posts()
+
+    if MANUAL_CHECK:
+
+        manual_check(posts)
+
+    else:
+
+        scheduled_check(posts)
 
 
 if __name__ == "__main__":
