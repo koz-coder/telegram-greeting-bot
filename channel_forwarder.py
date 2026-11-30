@@ -44,16 +44,23 @@ session.headers.update(HEADERS)
 def clean_caption(caption):
     caption = caption or ""
 
-    # Удаляем ссылки на исходный канал, даже без завершающего слеша.
-    caption = re.sub(
-        r"(?:https?://)?t\.me/militsya_uzbek(?:/\S*)?",
-        "",
-        caption,
-        flags=re.IGNORECASE,
-    )
+    cleaned_lines = []
 
+    for line in caption.splitlines():
+        if re.search(
+            r"(?:https?://)?(?:www\.)?t\.me/militsya_uzbek",
+            line,
+            flags=re.IGNORECASE,
+        ):
+            continue
+
+        if re.fullmatch(r"\s*👉\s*", line):
+            continue
+
+        cleaned_lines.append(line)
+
+    caption = "\n".join(cleaned_lines)
     caption = re.sub(r"@militsya_uzbek", "", caption, flags=re.IGNORECASE)
-    caption = re.sub(r"(?m)^\s*👉\s*$", "", caption)
     caption = re.sub(r"\n[ \t]*\n[ \t]*\n+", "\n\n", caption)
 
     return caption.strip()
