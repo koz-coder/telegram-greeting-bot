@@ -1,4 +1,4 @@
-name: Telegram Channel Forwarder
+name: Telegram Channel Forwarder - Auto
 
 on:
   schedule:
