@@ -3,7 +3,7 @@ name: Daily Telegram Greeting
 on:
   schedule:
     - cron: "0 4 * * *"
-    - cron: "0 5 * * *"
+    - cron: "7 5 * * *"
     - cron: "0 15 * * *"
     - cron: "0 19 * * *"
 
@@ -50,7 +50,7 @@ jobs:
 
   send-currency-rates:
     if: |
-      (github.event_name == 'schedule' && github.event.schedule == '0 5 * * *') ||
+      (github.event_name == 'schedule' && github.event.schedule == '7 5 * * *') ||
       (github.event_name == 'workflow_dispatch' && inputs.task == 'currency')
     runs-on: ubuntu-latest
     steps:
@@ -64,6 +64,15 @@ jobs:
 
       - name: Install dependencies
         run: pip install -r requirements.txt
+
+      - name: Show execution time
+        run: |
+          echo "Event: ${{ github.event_name }}"
+          echo "Schedule: ${{ github.event.schedule }}"
+          echo "UTC time:"
+          date -u
+          echo "Tashkent time:"
+          TZ=Asia/Tashkent date
 
       - name: Send currency rates
         env:
