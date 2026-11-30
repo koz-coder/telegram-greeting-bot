@@ -499,7 +499,11 @@ def main():
 
     seen = set(state.get("seen", []))
 
-    # One publication per workflow run, oldest unseen first.
+    # Process every unseen publication in chronological order.
+    # Save state after each successful publication so a later failure
+    # does not cause already forwarded publications to be sent again.
+    sent_count = 0
+
     for publication in publications:
         unseen_ids = [
             pid for pid in publication["post_ids"]
@@ -510,7 +514,10 @@ def main():
 
         success = send_publication(publication, seen)
         if not success:
-            logging.error("Publication remains queued for the next run.")
+            logging.error(
+                "Publication %s remains queued; stopping this run.",
+                publication["id"],
+            )
             return
 
         sent_ids = {
@@ -518,13 +525,22 @@ def main():
             for item in publication["media"]
             if item["post_id"] in unseen_ids
         }
+
         seen.update(sent_ids)
         state["seen"] = sorted(seen, key=post_number)
         save_state(state)
-        return
+        sent_count += 1
 
-    # Intentionally no Telegram message when there is nothing new.
-    logging.info("No new media publications.")
+        logging.info(
+            "Publication forwarded successfully: %s",
+            publication["id"],
+        )
+
+    if sent_count:
+        logging.info("Forwarded %s new publication(s).", sent_count)
+    else:
+        # Intentionally no Telegram message when there is nothing new.
+        logging.info("No new media publications.")
 
 
 if __name__ == "__main__":
