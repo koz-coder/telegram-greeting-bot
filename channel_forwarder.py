@@ -499,11 +499,8 @@ def main():
 
     seen = set(state.get("seen", []))
 
-    # Process every unseen publication in chronological order.
-    # Save state after each successful publication so a later failure
-    # does not cause already forwarded publications to be sent again.
-    sent_count = 0
-
+    # Send only the oldest unseen publication per run.
+    # Remaining publications stay unseen and will be sent on later hourly runs.
     for publication in publications:
         unseen_ids = [
             pid for pid in publication["post_ids"]
@@ -529,18 +526,15 @@ def main():
         seen.update(sent_ids)
         state["seen"] = sorted(seen, key=post_number)
         save_state(state)
-        sent_count += 1
 
         logging.info(
-            "Publication forwarded successfully: %s",
+            "Forwarded one publication successfully: %s",
             publication["id"],
         )
+        return
 
-    if sent_count:
-        logging.info("Forwarded %s new publication(s).", sent_count)
-    else:
-        # Intentionally no Telegram message when there is nothing new.
-        logging.info("No new media publications.")
+    # Intentionally no Telegram message when there is nothing new.
+    logging.info("No new media publications.")
 
 
 if __name__ == "__main__":
