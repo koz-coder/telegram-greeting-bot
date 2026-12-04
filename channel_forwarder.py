@@ -3,10 +3,13 @@ import logging
 import os
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup
 
 # -------------------- SETTINGS --------------------
@@ -22,6 +25,7 @@ TZ = ZoneInfo("Asia/Tashkent")
 MAX_MEDIA_SIZE = 49 * 1024 * 1024
 MAX_ALBUM_SIZE = 10
 TIMEOUT = (20, 90)
+MIN_SEND_INTERVAL = timedelta(hours=1)
 
 HEADERS = {
     "User-Agent": (
@@ -37,6 +41,23 @@ logging.basicConfig(
 )
 session = requests.Session()
 session.headers.update(HEADERS)
+
+# Safe retries for GET requests (channel page and media downloads).
+# POST requests to Telegram are handled separately to avoid duplicate sends
+# when a network timeout happens after Telegram has accepted a message.
+get_retries = Retry(
+    total=3,
+    connect=3,
+    read=3,
+    status=3,
+    backoff_factor=2,
+    status_forcelist=(429, 500, 502, 503, 504),
+    allowed_methods=frozenset(["GET"]),
+    respect_retry_after_header=True,
+)
+adapter = HTTPAdapter(max_retries=get_retries)
+session.mount("https://", adapter)
+session.mount("http://", adapter)
 
 
 # -------------------- CAPTIONS / AD FILTER --------------------
@@ -105,13 +126,30 @@ def load_state():
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         logging.warning("State file unreadable; using an empty state.")
-        return {"seen": []}
+        return {"seen": [], "last_sent_at": None}
 
+    # Backward compatibility with the older list-only state format.
     if isinstance(data, list):
-        return {"seen": [str(value) for value in data]}
+        return {"seen": [str(value) for value in data], "last_sent_at": None}
     if isinstance(data, dict):
-        return {"seen": [str(value) for value in data.get("seen", [])]}
-    return {"seen": []}
+        return {
+            "seen": [str(value) for value in data.get("seen", [])],
+            "last_sent_at": data.get("last_sent_at"),
+        }
+    return {"seen": [], "last_sent_at": None}
+
+
+def parse_utc_datetime(value):
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        logging.warning("Could not parse last_sent_at timestamp: %r", value)
+        return None
 
 
 def save_state(state):
@@ -354,17 +392,45 @@ def download_media(item, index):
 
 def telegram_send(method, data, files, timeout=180):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
-    response = requests.post(url, data=data, files=files, timeout=timeout)
-    try:
-        result = response.json()
-    except ValueError:
-        logging.error("Telegram returned an invalid response.")
+
+    # Retry only explicit Telegram 429 responses. Retrying an ambiguous
+    # timeout/5xx could duplicate a message if Telegram accepted it already.
+    for attempt in range(3):
+        try:
+            response = requests.post(url, data=data, files=files, timeout=timeout)
+        except requests.RequestException as error:
+            logging.error(
+                "Telegram request failed (%s). Not retrying automatically "
+                "because delivery status may be unknown: %s",
+                method,
+                error,
+            )
+            return False
+
+        try:
+            result = response.json()
+        except ValueError:
+            logging.error("Telegram returned an invalid response (HTTP %s).", response.status_code)
+            return False
+
+        if result.get("ok"):
+            return True
+
+        if response.status_code == 429 and attempt < 2:
+            retry_after = result.get("parameters", {}).get("retry_after", 5)
+            wait_seconds = max(1, min(int(retry_after), 60))
+            logging.warning(
+                "Telegram rate limit reached; retrying %s in %s seconds.",
+                method,
+                wait_seconds,
+            )
+            time.sleep(wait_seconds)
+            continue
+
+        logging.error("Telegram API error (HTTP %s): %s", response.status_code, result)
         return False
 
-    if not result.get("ok"):
-        logging.error("Telegram API error: %s", result)
-        return False
-    return True
+    return False
 
 
 def send_single(path, item, caption):
@@ -498,9 +564,36 @@ def main():
         return
 
     seen = set(state.get("seen", []))
+    now = datetime.now(timezone.utc)
+    last_sent_at = parse_utc_datetime(state.get("last_sent_at"))
 
-    # Send only the oldest unseen publication per run.
-    # Remaining publications stay unseen and will be sent on later hourly runs.
+    # Multiple scheduled attempts per hour improve resilience when GitHub
+    # delays one run, while this persisted timestamp enforces one send/hour.
+    if last_sent_at:
+        next_allowed_at = last_sent_at + MIN_SEND_INTERVAL
+        if now < next_allowed_at:
+            remaining = int((next_allowed_at - now).total_seconds())
+            logging.info(
+                "Hourly limit active. Last send: %s; next send allowed: %s "
+                "(about %s minutes remaining).",
+                last_sent_at.isoformat(),
+                next_allowed_at.isoformat(),
+                max(1, (remaining + 59) // 60),
+            )
+            return
+
+    pending_count = sum(
+        1 for publication in publications
+        if any(pid not in seen for pid in publication["post_ids"])
+    )
+    logging.info("Unsent publications waiting: %s", pending_count)
+    if last_sent_at:
+        logging.info("Last successful send: %s", last_sent_at.isoformat())
+    else:
+        logging.info("No previous successful send timestamp found.")
+
+    # Send only the oldest unseen publication per eligible run.
+    # Remaining publications stay unseen and will be sent on later attempts.
     for publication in publications:
         unseen_ids = [
             pid for pid in publication["post_ids"]
@@ -525,11 +618,16 @@ def main():
 
         seen.update(sent_ids)
         state["seen"] = sorted(seen, key=post_number)
+        state["last_sent_at"] = datetime.now(timezone.utc).isoformat()
         save_state(state)
 
         logging.info(
             "Forwarded one publication successfully: %s",
             publication["id"],
+        )
+        logging.info(
+            "Next publication will not be sent before %s.",
+            (parse_utc_datetime(state["last_sent_at"]) + MIN_SEND_INTERVAL).isoformat(),
         )
         return
 
