@@ -24,10 +24,9 @@ permissions:
   contents: write
 
 jobs:
+  # ВРЕМЕННО ОТКЛЮЧЕНО — утреннее приветствие
   send-morning-greeting:
-    if: |
-      (github.event_name == 'schedule' && github.event.schedule == '0 4 * * *') ||
-      (github.event_name == 'workflow_dispatch' && inputs.task == 'morning')
+    if: false
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -48,6 +47,7 @@ jobs:
           MESSAGE_TYPE: morning
         run: python daily_greeting.py
 
+  # КУРС ВАЛЮТ — ПРОДОЛЖАЕТ РАБОТАТЬ
   send-currency-rates:
     if: |
       (github.event_name == 'schedule' && github.event.schedule == '7 5 * * *') ||
@@ -81,10 +81,9 @@ jobs:
           MESSAGE_TYPE: currency
         run: python daily_greeting.py
 
+  # ВРЕМЕННО ОТКЛЮЧЕНО — погода
   send-weather:
-    if: |
-      (github.event_name == 'schedule' && github.event.schedule == '0 15 * * *') ||
-      (github.event_name == 'workflow_dispatch' && inputs.task == 'weather')
+    if: false
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -109,6 +108,7 @@ jobs:
           GROUP_CHAT_ID: ${{ secrets.GROUP_CHAT_ID }}
         run: python weather.py
 
+  # ПРАЗДНИЧНЫЕ ПОЗДРАВЛЕНИЯ — ПРОДОЛЖАЮТ РАБОТАТЬ
   send-holiday-greeting:
     if: |
       (github.event_name == 'schedule' && github.event.schedule == '0 19 * * *') ||
@@ -133,6 +133,7 @@ jobs:
           MESSAGE_TYPE: holiday
         run: python daily_greeting.py
 
+  # ПРЕДПРОСМОТР ДНЯ РОЖДЕНИЯ — ПРОДОЛЖАЕТ РАБОТАТЬ
   birthday-preview:
     if: github.event_name == 'workflow_dispatch' && inputs.task == 'birthday_preview'
     runs-on: ubuntu-latest
